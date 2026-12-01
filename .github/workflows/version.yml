@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure git
         run: |
@@ -64,5 +64,5 @@ jobs:
         run: |
           git fetch origin development
           git checkout development
-          git merge --no-edit origin/main
+          git merge --no-edit -m "chore: merge main into development [skip ci]" origin/main
           git push origin development
