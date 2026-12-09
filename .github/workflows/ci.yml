@@ -1,11 +1,6 @@
 name: CI
 
 on:
-<<<<<<< HEAD
-  pull_request:
-    branches: [development, main]
-=======
->>>>>>> main
   push:
   pull_request:
 
