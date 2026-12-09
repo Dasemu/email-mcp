@@ -1,13 +1,16 @@
 name: CI
 
 on:
+<<<<<<< HEAD
   pull_request:
     branches: [development, main]
+=======
+>>>>>>> main
   push:
-    branches: [development, main]
+  pull_request:
 
 jobs:
-  check:
+  ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,10 +23,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # No linter is configured yet; this is a minimal syntax check.
+      # No linter or test suite is configured; this is a syntax check.
       - name: Syntax check
         run: python -m py_compile server.py
-
-      # No test suite exists yet.
-      - name: Tests
-        run: echo "No test suite configured yet; skipping."
