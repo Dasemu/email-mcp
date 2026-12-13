@@ -18,6 +18,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # No linter or test suite is configured; this is a syntax check.
+      # No linter is configured: syntax check, then the unit tests (SMTP/IMAP mocked).
       - name: Syntax check
         run: python -m py_compile server.py
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
