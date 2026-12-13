@@ -8,7 +8,7 @@ streamable-http, for one or more configured email accounts.
 ## Commands
 - Run locally: `python server.py` (requires env vars below; see `.env.example`).
 - Install dependencies: `pip install -r requirements.txt`.
-- Test: no test suite yet (CI byte-compiles `server.py`).
+- Test: `python -m unittest discover -s tests` (stdlib unittest, SMTP/IMAP mocked). CI byte-compiles `server.py` and runs them.
 - Lint/format: no linter/formatter configured yet.
 - Build: none (plain Python script, deployed via Nixpacks — see `nixpacks.toml`).
 

@@ -6,9 +6,12 @@ import json
 import os
 import re
 import smtplib
+import time
+import urllib.request
 from contextlib import contextmanager
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
+from html.parser import HTMLParser
 
 from mcp.server.mcpserver import MCPServer
 
@@ -19,6 +22,9 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
 ACCOUNTS = json.loads(os.environ["EMAIL_ACCOUNTS"])
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("BIND_PORT", "8084"))
+# Optional JSON object mapping account -> display name used in From.
+DISPLAY_NAMES = json.loads(os.environ.get("EMAIL_DISPLAY_NAMES") or "{}")
+MAX_ATTACHMENT_MB = float(os.environ.get("MAX_ATTACHMENT_MB", "20"))
 
 mcp = MCPServer("email")
 
@@ -112,6 +118,135 @@ def _fetch_raw(conn, uid: str) -> bytes:
     raise ValueError(f"Email {uid} not found")
 
 
+class _TextExtractor(HTMLParser):
+    """Minimal HTML -> text, for HTML-only emails and the plain-text part of HTML mail."""
+
+    _BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table"}
+
+    def __init__(self):
+        super().__init__()
+        self.out: list[str] = []
+        self._skip = 0
+        self._href: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "head"):
+            self._skip += 1
+        if tag in self._BLOCK:
+            self.out.append("\n")
+        if tag == "li":
+            self.out.append("- ")
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "head") and self._skip:
+            self._skip -= 1
+        if tag == "a" and self._href and self._href.startswith("http"):
+            self.out.append(f" ({self._href})")
+            self._href = None
+        if tag in self._BLOCK:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.out.append(data)
+
+
+def html_to_text(html: str) -> str:
+    parser = _TextExtractor()
+    parser.feed(html)
+    text = "".join(parser.out)
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
+
+
+def _split_addresses(value: str | None) -> list[str]:
+    return [a.strip() for a in (value or "").split(",") if a.strip()]
+
+
+def _imap_quote(value: str) -> str:
+    """Quote a string for an IMAP SEARCH argument (no injection of extra criteria)."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _load_attachment(att: dict) -> tuple[bytes, str, str]:
+    """Attachment from {url} or {base64, filename}; returns (bytes, filename, mime)."""
+    limit = int(MAX_ATTACHMENT_MB * 1024 * 1024)
+    if att.get("url"):
+        url = att["url"]
+        if not re.match(r"^https?://", url, re.I):
+            raise ValueError("Attachment url must be http(s)")
+        req = urllib.request.Request(url, headers={"User-Agent": "email-mcp"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read(limit + 1)
+            ctype = r.headers.get_content_type()
+        if len(data) > limit:
+            raise ValueError(f"Attachment exceeds MAX_ATTACHMENT_MB ({MAX_ATTACHMENT_MB} MB)")
+        name = att.get("filename") or os.path.basename(urllib.request.urlparse(url).path) or "attachment"
+    elif att.get("base64"):
+        data = base64.b64decode(att["base64"])
+        if len(data) > limit:
+            raise ValueError(f"Attachment exceeds MAX_ATTACHMENT_MB ({MAX_ATTACHMENT_MB} MB)")
+        name = att.get("filename") or "attachment"
+        ctype = None
+    else:
+        raise ValueError("Each attachment needs url or base64")
+    mime = att.get("content_type") or (ctype if ctype and ctype != "application/octet-stream" else None)
+    if not mime:
+        import mimetypes
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return data, name, mime
+
+
+def build_message(account: str, to: str, subject: str, body: str | None = None,
+                  html_body: str | None = None, cc: str | None = None,
+                  reply_to: str | None = None, attachments: list[dict] | None = None,
+                  in_reply_to: str | None = None, references: str | None = None) -> EmailMessage:
+    if not body and not html_body:
+        raise ValueError("Pass body and/or html_body")
+    msg = EmailMessage()
+    name = DISPLAY_NAMES.get(account)
+    msg["From"] = formataddr((name, account)) if name else account
+    msg["To"] = to
+    if cc:
+        msg["Cc"] = cc
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg["Subject"] = subject
+    # Date and Message-ID: without them many providers score the mail as spam.
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=account.split("@")[-1])
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = f"{references} {in_reply_to}".strip() if references else in_reply_to
+    msg.set_content(body if body else html_to_text(html_body))
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
+    for att in attachments or []:
+        data, fname, mime = _load_attachment(att)
+        maintype, _, subtype = mime.partition("/")
+        msg.add_attachment(data, maintype=maintype, subtype=subtype or "octet-stream", filename=fname)
+    return msg
+
+
+def _send(account: str, msg: EmailMessage, recipients: list[str], save_to_sent: bool) -> dict:
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=60) as s:
+        s.login(account, _password(account))
+        s.send_message(msg, from_addr=account, to_addrs=recipients)
+    out = {"sent_to": recipients, "message_id": msg["Message-ID"]}
+    if save_to_sent:
+        try:
+            with _imap(account) as conn:
+                sent = _special_folder(_folders(conn), "\\Sent", "Sent")
+                conn.append(f'"{sent}"', "(\\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+            out["saved_to"] = sent
+        except Exception as exc:  # the mail is already sent; report, don't fail
+            out["save_to_sent_error"] = str(exc)
+    return out
+
+
+
 @mcp.tool()
 def list_accounts() -> list[str]:
     """List configured email accounts this MCP can access."""
@@ -163,11 +298,26 @@ def list_emails(account: str, folder: str = "INBOX", limit: int = 20,
 
 
 @mcp.tool()
-def search_emails(account: str, query: str, folder: str = "INBOX", limit: int = 20) -> list[dict]:
-    """Search emails in a folder by text (matches subject and body). Returns newest first."""
+def search_emails(account: str, query: str | None = None, folder: str = "INBOX", limit: int = 20,
+                  from_address: str | None = None, since: str | None = None,
+                  unread_only: bool = False) -> list[dict]:
+    """Search emails in a folder, newest first. query matches subject and body;
+    from_address filters by sender; since (YYYY-MM-DD) keeps mail received on or after
+    that day; unread_only keeps unseen mail. At least one filter is required."""
+    criteria: list[str] = []
+    if query:
+        criteria += ["TEXT", _imap_quote(query)]
+    if from_address:
+        criteria += ["FROM", _imap_quote(from_address)]
+    if since:
+        criteria += ["SINCE", time.strftime("%d-%b-%Y", time.strptime(since, "%Y-%m-%d"))]
+    if unread_only:
+        criteria.append("UNSEEN")
+    if not criteria:
+        raise ValueError("Pass query, from_address, since or unread_only")
     with _imap(account) as conn:
         conn.select(f'"{folder}"', readonly=True)
-        typ, data = conn.uid("search", "UTF-8", "TEXT", f'"{query}"')
+        typ, data = conn.uid("search", "CHARSET", "UTF-8", *criteria)
         uids = data[0].split()[-limit:][::-1]
         results = []
         for uid in uids:
@@ -184,12 +334,13 @@ def search_emails(account: str, query: str, folder: str = "INBOX", limit: int = 
 
 @mcp.tool()
 def get_email(account: str, folder: str, uid: str) -> dict:
-    """Get full details of an email: from/to/cc/subject/date, plain-text body, and a
-    list of attachment filenames (use get_attachment to fetch attachment content)."""
+    """Get full details of an email: from/to/cc/subject/date, plain-text body (converted
+    from HTML when the mail has no text part), and a list of attachment filenames (use get_attachment to fetch attachment content)."""
     with _imap(account) as conn:
         conn.select(f'"{folder}"', readonly=True)
         msg = email.message_from_bytes(_fetch_raw(conn, uid))
     body_text = None
+    body_html = None
     attachments = []
     parts = msg.walk() if msg.is_multipart() else [msg]
     for part in parts:
@@ -201,6 +352,13 @@ def get_email(account: str, folder: str, uid: str) -> dict:
             payload = part.get_payload(decode=True)
             if payload is not None:
                 body_text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        elif part.get_content_type() == "text/html" and "attachment" not in disp and body_html is None:
+            payload = part.get_payload(decode=True)
+            if payload is not None:
+                body_html = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+    if body_text is None and body_html is not None:
+        # HTML-only mail (newsletters, forms, many notifications): return readable text.
+        body_text = html_to_text(body_html)
     return {
         "uid": uid,
         "from": _decode_header_value(msg.get("From")),
@@ -208,6 +366,8 @@ def get_email(account: str, folder: str, uid: str) -> dict:
         "cc": _decode_header_value(msg.get("Cc")),
         "subject": _decode_header_value(msg.get("Subject")),
         "date": msg.get("Date"),
+        "message_id": msg.get("Message-ID"),
+        "reply_to": _decode_header_value(msg.get("Reply-To")),
         "body": body_text,
         "attachments": attachments,
     }
@@ -280,26 +440,56 @@ def purge_email(account: str, folder: str, uid: str) -> str:
 
 
 @mcp.tool()
-def send_email(account: str, to: str, subject: str, body: str,
-                cc: str | None = None, bcc: str | None = None) -> str:
-    """Send a plain-text email from the given account. to/cc/bcc accept comma-separated
-    addresses."""
-    msg = MIMEMultipart()
-    msg["From"] = account
-    msg["To"] = to
-    msg["Subject"] = subject
-    if cc:
-        msg["Cc"] = cc
-    msg.attach(MIMEText(body, "plain", "utf-8"))
-    recipients = [a.strip() for a in to.split(",") if a.strip()]
-    if cc:
-        recipients += [a.strip() for a in cc.split(",") if a.strip()]
-    if bcc:
-        recipients += [a.strip() for a in bcc.split(",") if a.strip()]
-    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-        s.login(account, _password(account))
-        s.sendmail(account, recipients, msg.as_string())
-    return f"Sent to {', '.join(recipients)}"
+def send_email(account: str, to: str, subject: str, body: str | None = None,
+               cc: str | None = None, bcc: str | None = None, html_body: str | None = None,
+               attachments: list[dict] | None = None, reply_to: str | None = None,
+               save_to_sent: bool = True) -> dict:
+    """Send an email from the given account. to/cc/bcc accept comma-separated addresses.
+    Pass body (plain text) and/or html_body (HTML; a plain-text version is generated
+    automatically when body is omitted, so the mail still reads well everywhere).
+    attachments: list of {"url": "https://..."} (downloaded by the server) or
+    {"base64": "...", "filename": "report.pdf"}; optional "filename"/"content_type".
+    reply_to sets the Reply-To header. A copy is saved in the Sent folder unless
+    save_to_sent=false. Returns the recipients and the Message-ID."""
+    msg = build_message(account, to, subject, body=body, html_body=html_body, cc=cc,
+                        reply_to=reply_to, attachments=attachments)
+    recipients = _split_addresses(to) + _split_addresses(cc) + _split_addresses(bcc)
+    return _send(account, msg, recipients, save_to_sent)
+
+
+@mcp.tool()
+def reply_email(account: str, folder: str, uid: str, body: str | None = None,
+                html_body: str | None = None, reply_all: bool = False,
+                attachments: list[dict] | None = None, save_to_sent: bool = True) -> dict:
+    """Reply to an email (by folder + uid) so it stays in the same thread for the
+    recipient: sets "Re:" subject, In-Reply-To and References, answers the Reply-To
+    address (or the sender), and with reply_all=true also the other To/Cc recipients
+    (never the account itself). Same body/html_body/attachments rules as send_email.
+    Marks the original as answered."""
+    with _imap(account) as conn:
+        conn.select(f'"{folder}"')
+        original = email.message_from_bytes(_fetch_raw(conn, uid))
+        msg_id = original.get("Message-ID")
+        reply_target = original.get("Reply-To") or original.get("From")
+        to = [parseaddr(reply_target)[1]]
+        cc: list[str] = []
+        if reply_all:
+            for header in ("To", "Cc"):
+                for _, addr in email.utils.getaddresses([original.get(header) or ""]):
+                    if addr and addr.lower() != account.lower() and addr not in to and addr not in cc:
+                        cc.append(addr)
+        subject = _decode_header_value(original.get("Subject")) or ""
+        if not re.match(r"^\s*(re|aw|sv)\s*:", subject, re.I):
+            subject = f"Re: {subject}"
+        msg = build_message(account, ", ".join(to), subject, body=body, html_body=html_body,
+                            cc=", ".join(cc) or None, attachments=attachments,
+                            in_reply_to=msg_id, references=original.get("References"))
+        out = _send(account, msg, to + cc, save_to_sent)
+        try:
+            conn.uid("STORE", uid, "+FLAGS", "(\\Answered)")
+        except imaplib.IMAP4.error:
+            pass
+    return out
 
 
 if __name__ == "__main__":
