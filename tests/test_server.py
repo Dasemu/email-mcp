@@ -176,6 +176,24 @@ class EmailTests(unittest.TestCase):
         part = [p for p in msg.iter_attachments()][0]
         self.assertEqual((part.get_filename(), part.get_content_type(), part.get_payload(decode=True)), ("offer.pdf", "application/pdf", b"%PDF"))
 
+    def test_attachment_from_upload_id(self):
+        import tempfile
+        from pathlib import Path
+
+        import file_transfer as ft
+
+        os.environ["MCP_PUBLIC_URL"] = "https://mcp.example.com/mcp/mail"
+        with tempfile.TemporaryDirectory() as tmp:
+            server.files = ft.FileStore(directory=Path(tmp))
+            info = server.create_upload_url()
+            (Path(tmp) / f"up-{info['upload_id']}").write_bytes(b"%PDF")
+            server.files.uploads[info["upload_id"]].received = True
+            out = server.send_email("info@example.com", "ana@client.com", "Offer", body="Hi",
+                                    attachments=[{"upload_id": info["upload_id"], "filename": "offer.pdf"}])
+        self.assertEqual(out["sent_to"], ["ana@client.com"])
+        part = list(FakeSMTP.sent[-1][0].iter_attachments())[0]
+        self.assertEqual((part.get_filename(), part.get_payload(decode=True)), ("offer.pdf", b"%PDF"))
+
 
 if __name__ == "__main__":
     unittest.main()

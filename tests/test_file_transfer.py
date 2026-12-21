@@ -149,6 +149,28 @@ class FileTransferTests(unittest.TestCase):
             item.expires = time.time() - 1
         self.assertEqual(self.client.get(url).status_code, 404)
 
+    def test_link_upload_accepts_any_size_up_to_the_limit_and_is_single_use(self):
+        info = self.store.reserve_upload(max_size=8)
+        self.assertIn("/files/", info["upload_url"])
+        path = "/files/" + info["upload_id"]
+        self.assertEqual(self.client.put(path, content=b"123456789").status_code, 413)
+        info = self.store.reserve_upload(max_size=8)
+        path = "/files/" + info["upload_id"]
+        with self.assertRaises(ft.FileTransferError):
+            self.store.take_upload(info["upload_id"])  # nothing uploaded yet
+        self.assertEqual(self.client.put(path, content=b"abc").status_code, 200)
+        staged = self.store.take_upload(info["upload_id"])
+        self.assertEqual(staged.read_bytes(), b"abc")
+        with self.assertRaises(ft.FileTransferError):
+            self.store.take_upload(info["upload_id"])
+
+    def test_download_link(self):
+        source = Path(self.tmp.name) / "d.bin"
+        source.write_bytes(b"data")
+        link = self.store.stage_download_link(source, "d.bin", "application/octet-stream", delete_after=False)
+        self.assertEqual((link["size"], link["name"]), (4, "d.bin"))
+        self.assertEqual(self.client.get("/files/" + link["download_url"].split("/files/")[1]).content, b"data")
+
 
 if __name__ == "__main__":
     unittest.main()

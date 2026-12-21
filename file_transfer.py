@@ -106,13 +106,14 @@ def _b64url_sha256(data: bytes) -> str:
 @dataclass
 class _Upload:
     path: Path
-    size: int
+    size: int | None  # None: link-based upload, any size up to max_size
     tool: str
     arguments: str
     digest: str | None
     expires: float
     received: bool = False
     used: bool = False
+    max_size: int | None = None
 
 
 @dataclass
@@ -206,6 +207,37 @@ class FileStore:
     def discard(self, path: Path) -> None:
         path.unlink(missing_ok=True)
 
+    # -- link-based transfers (no extension: the client PUTs/GETs the URL itself, e.g. with curl) ------
+    def reserve_upload(self, max_size: int) -> dict[str, Any]:
+        """A one-shot upload URL for clients without file transfer support. Returns what to show the caller."""
+        self.purge()
+        base = public_base_url()
+        if not base:
+            raise FileTransferError("MCP_PUBLIC_URL is not configured, so upload links are unavailable.")
+        upload_id = secrets.token_urlsafe(32)
+        with self.lock:
+            self.uploads[upload_id] = _Upload(
+                path=self.directory / f"up-{upload_id}", size=None, tool="", arguments="", digest=None,
+                expires=time.time() + UPLOAD_TTL_SECONDS, max_size=max_size,
+            )
+        url = f"{base}/files/{upload_id}"
+        return {
+            "upload_id": upload_id, "upload_url": url, "method": "PUT", "max_bytes": max_size,
+            "expires_in_seconds": UPLOAD_TTL_SECONDS,
+            "example": f"curl -sf -X PUT --data-binary @FILE '{url}'",
+        }
+
+    def take_upload(self, upload_id: str) -> Path:
+        """The staged file of a link-based upload (usable once; delete it when done)."""
+        with self.lock:
+            upload = self.uploads.get(upload_id or "")
+            if upload is None or upload.size is not None or upload.used or upload.expires < time.time():
+                raise FileTransferError("Unknown, used or expired upload_id. Call create_upload_url again.")
+            if not upload.received:
+                raise FileTransferError("Nothing was uploaded to that URL yet. PUT the file first.")
+            upload.used = True
+        return upload.path
+
     async def handle_put(self, request: Request) -> Response:
         upload_id = request.path_params["file_id"]
         with self.lock:
@@ -214,18 +246,21 @@ class FileStore:
                 return JSONResponse({"error": "not_found"}, status_code=404)
             upload.received = False
         declared_length = request.headers.get("content-length")
-        if declared_length is not None and declared_length != str(upload.size):
+        limit = upload.size if upload.size is not None else upload.max_size
+        if upload.size is not None and declared_length is not None and declared_length != str(upload.size):
             return JSONResponse({"error": "size_mismatch"}, status_code=400)
+        if upload.size is None and declared_length is not None and limit is not None and int(declared_length) > limit:
+            return JSONResponse({"error": "too_large"}, status_code=413)
         written = 0
         tmp = upload.path.with_suffix(".part")
         try:
             with tmp.open("wb") as handle:
                 async for chunk in request.stream():
                     written += len(chunk)
-                    if written > upload.size:
+                    if limit is not None and written > limit:
                         raise ValueError("too large")
                     handle.write(chunk)
-            if written != upload.size:
+            if (upload.size is not None and written != upload.size) or written == 0:
                 raise ValueError("short")
             os.replace(tmp, upload.path)
         except ValueError:
@@ -263,6 +298,20 @@ class FileStore:
             content=[TextContent(type="text", text=f"Offering {target['name']} for download.")],
             _meta={FILES: {"downloads": [target]}},
         )
+
+    def stage_download_link(self, path: Path, name: str, mime_type: str = "application/octet-stream",
+                            delete_after: bool = True) -> dict[str, Any]:
+        """A one-hour GET URL for clients without file transfer support (open it or curl it)."""
+        base = public_base_url()
+        if not base:
+            raise FileTransferError("MCP_PUBLIC_URL is not configured, so download links are unavailable.")
+        self.purge()
+        download_id = secrets.token_urlsafe(32)
+        with self.lock:
+            self.downloads[download_id] = _Download(path=path, mime_type=mime_type,
+                                                     expires=time.time() + DOWNLOAD_TTL_SECONDS, delete_after=delete_after)
+        return {"name": Path(name).name or "file", "mime_type": mime_type, "size": path.stat().st_size,
+                "download_url": f"{base}/files/{download_id}", "expires_in_seconds": DOWNLOAD_TTL_SECONDS}
 
     async def handle_get(self, request: Request) -> Response:
         with self.lock:
