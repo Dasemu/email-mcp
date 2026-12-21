@@ -27,9 +27,10 @@ notes as they are added.
   read from the environment, never from a committed file.
 
 ## Deployment
-Deployed via Nixpacks (`nixpacks.toml`: `python server.py`) to a PaaS-style host, not
-the LXC/systemd pattern. The server binds to `BIND_HOST`/`BIND_PORT` and speaks MCP
-over streamable-http.
+Deployed through [remote-mcp-manager](https://github.com/Dasemu/remote-mcp-manager), which builds it
+with Nixpacks (`nixpacks.toml`: `python server.py`), injects `HOST`/`PORT` and proxies an
+authenticated `/mcp/<slug>` URL. Not the LXC/systemd pattern. The server binds to `HOST`/`PORT`
+(falling back to `BIND_HOST`/`BIND_PORT`) and speaks MCP over streamable-http; it has no auth of its own.
 
 ## Gotchas
 - `purge_email` permanently deletes a message; there is no undo.

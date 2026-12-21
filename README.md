@@ -12,4 +12,16 @@ set -a; source email-mcp.env; set +a
 python server.py
 ```
 
-See `CLAUDE.md` for architecture and conventions, and `docs/` for further documentation.
+See `CLAUDE.md` for architecture and conventions.
+
+## Deploying with remote-mcp-manager
+
+This server is meant to run behind [remote-mcp-manager](https://github.com/Dasemu/remote-mcp-manager),
+which builds it with Nixpacks (`nixpacks.toml`), runs it in a container and exposes it at an
+authenticated `https://<your-domain>/mcp/<slug>` URL guarded by a bearer token.
+
+1. In the manager, install from this repo's URL. It reads the variables from `.env.example`.
+2. Fill in the required variables (`IMAP_HOST`, `SMTP_HOST` and `EMAIL_ACCOUNTS`). Leave `HOST`/`PORT` alone: the manager injects them.
+3. Build, deploy, then point your MCP client at the manager's `/mcp/<slug>` URL with its token.
+
+The server has **no authentication of its own**; never expose its port directly.
