@@ -20,8 +20,9 @@ IMAP_PORT = int(os.environ.get("IMAP_PORT", "993"))
 SMTP_HOST = os.environ["SMTP_HOST"]
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
 ACCOUNTS = json.loads(os.environ["EMAIL_ACCOUNTS"])
-BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
-BIND_PORT = int(os.environ.get("BIND_PORT", "8084"))
+# remote-mcp-manager injects HOST/PORT; BIND_HOST/BIND_PORT remain for standalone runs.
+BIND_HOST = os.environ.get("HOST") or os.environ.get("BIND_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("PORT") or os.environ.get("BIND_PORT", "8084"))
 # Optional JSON object mapping account -> display name used in From.
 DISPLAY_NAMES = json.loads(os.environ.get("EMAIL_DISPLAY_NAMES") or "{}")
 MAX_ATTACHMENT_MB = float(os.environ.get("MAX_ATTACHMENT_MB", "20"))
