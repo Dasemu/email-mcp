@@ -182,7 +182,15 @@ def _imap_quote(value: str) -> str:
 def _load_attachment(att: dict) -> tuple[bytes, str, str]:
     """Attachment from {url} or {base64, filename}; returns (bytes, filename, mime)."""
     limit = int(MAX_ATTACHMENT_MB * 1024 * 1024)
-    if att.get("url"):
+    if att.get("upload_id"):
+        staged = files.take_upload(att["upload_id"])
+        try:
+            data = staged.read_bytes()
+        finally:
+            files.discard(staged)
+        name = att.get("filename") or "attachment"
+        ctype = None
+    elif att.get("url"):
         url = att["url"]
         if not re.match(r"^https?://", url, re.I):
             raise ValueError("Attachment url must be http(s)")
@@ -200,7 +208,7 @@ def _load_attachment(att: dict) -> tuple[bytes, str, str]:
         name = att.get("filename") or "attachment"
         ctype = None
     else:
-        raise ValueError("Each attachment needs url or base64")
+        raise ValueError("Each attachment needs url, base64 or upload_id")
     mime = att.get("content_type") or (ctype if ctype and ctype != "application/octet-stream" else None)
     if not mime:
         import mimetypes
@@ -406,6 +414,36 @@ def get_attachment(account: str, folder: str, uid: str, filename: str,
 
 
 @mcp.tool()
+def create_upload_url() -> dict:
+    """Get a one-shot URL (valid for an hour, up to MAX_ATTACHMENT_MB) to which a local file is
+    sent with a plain HTTP PUT, e.g. `curl -sf -X PUT --data-binary @offer.pdf '<upload_url>'`,
+    without passing the bytes through the chat. Then use the returned upload_id as an
+    attachment of send_email/reply_email: {"upload_id": "...", "filename": "offer.pdf"}. Works with
+    any client that can run curl or send an HTTP PUT; no MCP file transfer support or connector
+    approval needed."""
+    try:
+        return files.reserve_upload(int(MAX_ATTACHMENT_MB * 1024 * 1024))
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
+
+
+@mcp.tool()
+def get_attachment_url(account: str, folder: str, uid: str, filename: str) -> dict:
+    """Get a one-hour download URL for an email attachment, served by this MCP server, e.g. to
+    `curl -O` it or open it in a browser. No base64 and no MCP file transfer support needed."""
+    part = _find_attachment(account, folder, uid, filename)
+    payload = part.get_payload(decode=True)
+    if len(payload) > int(MAX_ATTACHMENT_MB * 1024 * 1024) * 5:
+        raise ValueError("The attachment is too large to hand over.")
+    try:
+        with tempfile.NamedTemporaryFile(dir=files.directory, delete=False) as tmp:
+            tmp.write(payload)
+        return files.stage_download_link(Path(tmp.name), filename, part.get_content_type())
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
+
+
+@mcp.tool()
 def fetch_attachment(account: str, folder: str, uid: str, filename: str, ctx: Context) -> CallToolResult:
     """Hand an email attachment to the user as a file download in Claude (MCP file transfer),
     without base64. Needs a client with MCP file download support; otherwise use get_attachment."""
@@ -477,8 +515,9 @@ def send_email(account: str, to: str, subject: str, body: str | None = None,
     """Send an email from the given account. to/cc/bcc accept comma-separated addresses.
     Pass body (plain text) and/or html_body (HTML; a plain-text version is generated
     automatically when body is omitted, so the mail still reads well everywhere).
-    attachments: list of {"url": "https://..."} (downloaded by the server) or
-    {"base64": "...", "filename": "report.pdf"}; optional "filename"/"content_type".
+    attachments: list of {"url": "https://..."} (downloaded by the server),
+    {"base64": "...", "filename": "report.pdf"} or {"upload_id": "...", "filename": "report.pdf"}
+    (a local file PUT to the URL from create_upload_url); optional "filename"/"content_type".
     reply_to sets the Reply-To header. A copy is saved in the Sent folder unless
     save_to_sent=false. Returns the recipients and the Message-ID."""
     msg = build_message(account, to, subject, body=body, html_body=html_body, cc=cc,
