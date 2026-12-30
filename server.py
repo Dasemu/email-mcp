@@ -13,20 +13,29 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from html.parser import HTMLParser
 
-from mcp.server.mcpserver import MCPServer
+import tempfile
+from pathlib import Path
+
+from mcp.server.mcpserver import Context, MCPServer
+from mcp_types import CallToolResult, ToolAnnotations
 
 IMAP_HOST = os.environ["IMAP_HOST"]
 IMAP_PORT = int(os.environ.get("IMAP_PORT", "993"))
 SMTP_HOST = os.environ["SMTP_HOST"]
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
 ACCOUNTS = json.loads(os.environ["EMAIL_ACCOUNTS"])
-BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
-BIND_PORT = int(os.environ.get("BIND_PORT", "8084"))
+# remote-mcp-manager injects HOST/PORT; BIND_HOST/BIND_PORT remain for standalone runs.
+BIND_HOST = os.environ.get("HOST") or os.environ.get("BIND_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("PORT") or os.environ.get("BIND_PORT", "8084"))
 # Optional JSON object mapping account -> display name used in From.
 DISPLAY_NAMES = json.loads(os.environ.get("EMAIL_DISPLAY_NAMES") or "{}")
 MAX_ATTACHMENT_MB = float(os.environ.get("MAX_ATTACHMENT_MB", "20"))
 
-mcp = MCPServer("email")
+from file_transfer import FileStore, FileTransferError, FilesExtension, mark_file_argument, refusal  # noqa: E402
+
+files = FileStore()
+mcp = MCPServer("email", extensions=[FilesExtension()])
+files.register_routes(mcp)
 
 
 def _password(account: str) -> str:
@@ -173,7 +182,15 @@ def _imap_quote(value: str) -> str:
 def _load_attachment(att: dict) -> tuple[bytes, str, str]:
     """Attachment from {url} or {base64, filename}; returns (bytes, filename, mime)."""
     limit = int(MAX_ATTACHMENT_MB * 1024 * 1024)
-    if att.get("url"):
+    if att.get("upload_id"):
+        staged = files.take_upload(att["upload_id"])
+        try:
+            data = staged.read_bytes()
+        finally:
+            files.discard(staged)
+        name = att.get("filename") or "attachment"
+        ctype = None
+    elif att.get("url"):
         url = att["url"]
         if not re.match(r"^https?://", url, re.I):
             raise ValueError("Attachment url must be http(s)")
@@ -191,7 +208,7 @@ def _load_attachment(att: dict) -> tuple[bytes, str, str]:
         name = att.get("filename") or "attachment"
         ctype = None
     else:
-        raise ValueError("Each attachment needs url or base64")
+        raise ValueError("Each attachment needs url, base64 or upload_id")
     mime = att.get("content_type") or (ctype if ctype and ctype != "application/octet-stream" else None)
     if not mime:
         import mimetypes
@@ -373,22 +390,73 @@ def get_email(account: str, folder: str, uid: str) -> dict:
     }
 
 
-@mcp.tool()
-def get_attachment(account: str, folder: str, uid: str, filename: str,
-                    max_bytes: int = 5_000_000) -> dict:
-    """Fetch an email attachment's content, base64-encoded. Fails if it exceeds max_bytes."""
+def _find_attachment(account: str, folder: str, uid: str, filename: str):
     with _imap(account) as conn:
         conn.select(f'"{folder}"', readonly=True)
         msg = email.message_from_bytes(_fetch_raw(conn, uid))
     for part in msg.walk():
         fname = part.get_filename()
         if fname and _decode_header_value(fname) == filename:
-            payload = part.get_payload(decode=True)
-            if len(payload) > max_bytes:
-                raise ValueError(f"Attachment exceeds max_bytes ({len(payload)} > {max_bytes})")
-            return {"filename": filename, "content_type": part.get_content_type(),
-                     "base64": base64.b64encode(payload).decode("ascii")}
+            return part
     raise ValueError(f"Attachment {filename!r} not found on email {uid}")
+
+
+@mcp.tool()
+def get_attachment(account: str, folder: str, uid: str, filename: str,
+                    max_bytes: int = 5_000_000) -> dict:
+    """Fetch an email attachment's content, base64-encoded. Fails if it exceeds max_bytes."""
+    part = _find_attachment(account, folder, uid, filename)
+    payload = part.get_payload(decode=True)
+    if len(payload) > max_bytes:
+        raise ValueError(f"Attachment exceeds max_bytes ({len(payload)} > {max_bytes})")
+    return {"filename": filename, "content_type": part.get_content_type(),
+            "base64": base64.b64encode(payload).decode("ascii")}
+
+
+@mcp.tool()
+def create_upload_url() -> dict:
+    """Get a one-shot URL (valid for an hour, up to MAX_ATTACHMENT_MB) to which a local file is
+    sent with a plain HTTP PUT, e.g. `curl -sf -X PUT --data-binary @offer.pdf '<upload_url>'`,
+    without passing the bytes through the chat. Then use the returned upload_id as an
+    attachment of send_email/reply_email: {"upload_id": "...", "filename": "offer.pdf"}. Works with
+    any client that can run curl or send an HTTP PUT; no MCP file transfer support or connector
+    approval needed."""
+    try:
+        return files.reserve_upload(int(MAX_ATTACHMENT_MB * 1024 * 1024))
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
+
+
+@mcp.tool()
+def get_attachment_url(account: str, folder: str, uid: str, filename: str) -> dict:
+    """Get a one-hour download URL for an email attachment, served by this MCP server, e.g. to
+    `curl -O` it or open it in a browser. No base64 and no MCP file transfer support needed."""
+    part = _find_attachment(account, folder, uid, filename)
+    payload = part.get_payload(decode=True)
+    if len(payload) > int(MAX_ATTACHMENT_MB * 1024 * 1024) * 5:
+        raise ValueError("The attachment is too large to hand over.")
+    try:
+        with tempfile.NamedTemporaryFile(dir=files.directory, delete=False) as tmp:
+            tmp.write(payload)
+        return files.stage_download_link(Path(tmp.name), filename, part.get_content_type())
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
+
+
+@mcp.tool()
+def fetch_attachment(account: str, folder: str, uid: str, filename: str, ctx: Context) -> CallToolResult:
+    """Hand an email attachment to the user as a file download in Claude (MCP file transfer),
+    without base64. Needs a client with MCP file download support; otherwise use get_attachment."""
+    part = _find_attachment(account, folder, uid, filename)
+    payload = part.get_payload(decode=True)
+    if len(payload) > int(MAX_ATTACHMENT_MB * 1024 * 1024) * 5:
+        return refusal("The attachment is too large to hand over.")
+    try:
+        with tempfile.NamedTemporaryFile(dir=files.directory, delete=False) as tmp:
+            tmp.write(payload)
+        return files.offer_download(ctx, Path(tmp.name), filename, part.get_content_type())
+    except FileTransferError as e:
+        return refusal(str(e))
 
 
 @mcp.tool()
@@ -447,14 +515,50 @@ def send_email(account: str, to: str, subject: str, body: str | None = None,
     """Send an email from the given account. to/cc/bcc accept comma-separated addresses.
     Pass body (plain text) and/or html_body (HTML; a plain-text version is generated
     automatically when body is omitted, so the mail still reads well everywhere).
-    attachments: list of {"url": "https://..."} (downloaded by the server) or
-    {"base64": "...", "filename": "report.pdf"}; optional "filename"/"content_type".
+    attachments: list of {"url": "https://..."} (downloaded by the server),
+    {"base64": "...", "filename": "report.pdf"} or {"upload_id": "...", "filename": "report.pdf"}
+    (a local file PUT to the URL from create_upload_url); optional "filename"/"content_type".
     reply_to sets the Reply-To header. A copy is saved in the Sent folder unless
     save_to_sent=false. Returns the recipients and the Message-ID."""
     msg = build_message(account, to, subject, body=body, html_body=html_body, cc=cc,
                         reply_to=reply_to, attachments=attachments)
     recipients = _split_addresses(to) + _split_addresses(cc) + _split_addresses(bcc)
     return _send(account, msg, recipients, save_to_sent)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Send email with an attached file", read_only_hint=False, destructive_hint=True))
+def send_email_with_file(account: str, to: str, subject: str, attachment: dict, ctx: Context,
+                         body: str | None = None, cc: str | None = None, bcc: str | None = None,
+                         html_body: str | None = None, reply_to: str | None = None,
+                         save_to_sent: bool = True):
+    """Send an email with a file the user attached in Claude as its attachment (MCP file
+    upload; up to MAX_ATTACHMENT_MB). Same fields as send_email. Needs a client with file
+    upload support; otherwise use send_email with attachments (url or base64)."""
+    arguments = {"account": account, "to": to, "subject": subject, "attachment": attachment, "body": body,
+                 "cc": cc, "bcc": bcc, "html_body": html_body, "reply_to": reply_to, "save_to_sent": save_to_sent}
+    try:
+        if ctx.request_state is None:
+            pending = files.request_upload(ctx, "send_email_with_file", arguments, argument="attachment",
+                                           max_size=int(MAX_ATTACHMENT_MB * 1024 * 1024))
+            if pending is not None:
+                return pending
+            staged = None
+        else:
+            staged = files.finish_upload(ctx, "send_email_with_file", arguments)
+        try:
+            data = staged.read_bytes() if staged else b""
+            item = {"base64": base64.b64encode(data).decode("ascii"),
+                    "filename": attachment.get("name") or "attachment",
+                    "content_type": attachment.get("mimeType")}
+            msg = build_message(account, to, subject, body=body, html_body=html_body, cc=cc,
+                                reply_to=reply_to, attachments=[item])
+            recipients = _split_addresses(to) + _split_addresses(cc) + _split_addresses(bcc)
+            return _send(account, msg, recipients, save_to_sent)
+        finally:
+            if staged:
+                files.discard(staged)
+    except FileTransferError as e:
+        return refusal(str(e))
 
 
 @mcp.tool()
@@ -490,6 +594,10 @@ def reply_email(account: str, folder: str, uid: str, body: str | None = None,
         except imaplib.IMAP4.error:
             pass
     return out
+
+
+mark_file_argument(mcp, "send_email_with_file", "attachment", max_size=int(MAX_ATTACHMENT_MB * 1024 * 1024),
+                   description="The file to attach.")
 
 
 if __name__ == "__main__":
